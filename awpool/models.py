@@ -62,6 +62,11 @@ class PeerInfo:
     reachable: Optional[bool] = None
     models: dict[str, ModelState] = field(default_factory=dict)
     capacity: int = 0
+    vram_gb: float = 0.0
+    bandwidth_gbps: float = 0.0
+    host_ram_gb: float = 0.0
+    url: str = ""
+    rtt_ms: float = 0.0
 
 
 def is_model_catalog(payload: Any) -> bool:

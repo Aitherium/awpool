@@ -109,3 +109,126 @@ def pick_peer(peers: list[PeerInfo], model: str) -> Optional[Placement]:
 
     # Every peer is confirmed unreachable: there is no candidate at all.
     return None
+
+
+@dataclass(frozen=True)
+class PipelineModelSpec:
+    """Resource footprint of a sharded MoE/LLM pipeline model (e.g. DeepSeek-V4.1-Flash-1017)."""
+
+    model_id: str
+    n_layers: int
+    weights_gb: float
+    engram_gb: float = 0.0
+    draft_gb: float = 0.0
+    reserve_per_node_gb: float = 3.0
+
+
+@dataclass(frozen=True)
+class PipelineStage:
+    """One contiguous layer stage assigned to a single mesh GPU peer."""
+
+    stage_idx: int
+    peer: str
+    url: str
+    layer_start: int
+    layer_end: int
+    vram_budget_gb: float
+    has_drafter: bool = False
+    has_engram_mmap: bool = False
+    next_hop_url: str = ""
+
+
+@dataclass(frozen=True)
+class PipelinePlan:
+    """Auto-populated multi-device AitherMesh pipeline plan across all reachable GPU peers."""
+
+    model_id: str
+    stages: tuple[PipelineStage, ...]
+    engram_peer: str
+    drafter_peer: str
+    total_usable_vram_gb: float
+    fits: bool
+    reason: str
+
+
+def plan_pipeline(peers: list[PeerInfo], spec: PipelineModelSpec) -> Optional[PipelinePlan]:
+    """Auto-populate a contiguous layer-split pipeline across all reachable GPU peers on AitherMesh.
+
+    Pure logic (zero I/O): re-run whenever a peer joins or leaves AitherMesh (e.g. Framework RTX 5070
+    joining RTX 5090 + DGX Spark) to automatically rebalance layers, pin the speculative drafter on the
+    highest-bandwidth GPU (Stage 0), and offload O(1) Engram tables to host RAM/NVMe (0 GPU VRAM).
+    """
+    gpu_peers = [
+        p for p in peers
+        if p.reachable is True and (p.vram_gb - spec.reserve_per_node_gb) > 1.0
+    ]
+    if not gpu_peers:
+        return None
+
+    engram_peer = ""
+    if spec.engram_gb > 0.0:
+        ram_peers = [p for p in peers if p.reachable is True]
+        best_ram = max(ram_peers, key=lambda p: (p.host_ram_gb, p.vram_gb, p.name))
+        engram_peer = best_ram.name
+
+    ordered = sorted(gpu_peers, key=lambda p: (-p.bandwidth_gbps, -p.vram_gb, p.name))
+    drafter_peer = ordered[0].name if spec.draft_gb > 0.0 else ""
+
+    usable: list[tuple[PeerInfo, float]] = []
+    for idx, p in enumerate(ordered):
+        avail = max(0.0, p.vram_gb - spec.reserve_per_node_gb)
+        if idx == 0 and spec.draft_gb > 0.0:
+            avail = max(0.0, avail - spec.draft_gb)
+        if avail > 0.5:
+            usable.append((p, avail))
+
+    if not usable:
+        return None
+
+    total_usable = sum(u for _, u in usable)
+    fits = total_usable >= spec.weights_gb
+
+    n_stages = len(usable)
+    raw_counts = [max(1, int(round(spec.n_layers * (u / total_usable)))) for _, u in usable]
+    largest_idx = max(range(n_stages), key=lambda i: usable[i][1])
+    diff = spec.n_layers - sum(raw_counts)
+    raw_counts[largest_idx] = max(1, raw_counts[largest_idx] + diff)
+
+    stages: list[PipelineStage] = []
+    cursor = 0
+    for idx, ((p, avail), cnt) in enumerate(zip(usable, raw_counts)):
+        l_start = cursor
+        l_end = spec.n_layers if idx == n_stages - 1 else min(spec.n_layers, cursor + cnt)
+        cursor = l_end
+        nxt_url = usable[idx + 1][0].url if idx + 1 < n_stages else ""
+        stages.append(PipelineStage(
+            stage_idx=idx,
+            peer=p.name,
+            url=p.url,
+            layer_start=l_start,
+            layer_end=l_end,
+            vram_budget_gb=round(avail + (spec.draft_gb if idx == 0 else 0.0), 2),
+            has_drafter=(p.name == drafter_peer),
+            has_engram_mmap=(p.name == engram_peer),
+            next_hop_url=nxt_url,
+        ))
+
+    reason = (
+        f"{spec.model_id}: {len(stages)} stages across {[s.peer for s in stages]} "
+        f"({total_usable:.1f} GiB usable >= {spec.weights_gb:.1f} GiB weights"
+        + (f", engram={spec.engram_gb:.1f} GiB mmap@{engram_peer}" if engram_peer else "")
+        + (f", drafter={spec.draft_gb:.1f} GiB@{drafter_peer}" if drafter_peer else "")
+        + ")"
+    ) if fits else (
+        f"{spec.model_id}: insufficient mesh VRAM ({total_usable:.1f} GiB usable < {spec.weights_gb:.1f} GiB needed); "
+        f"add another GPU peer to AitherMesh"
+    )
+    return PipelinePlan(
+        model_id=spec.model_id,
+        stages=tuple(stages),
+        engram_peer=engram_peer,
+        drafter_peer=drafter_peer,
+        total_usable_vram_gb=round(total_usable, 2),
+        fits=fits,
+        reason=reason,
+    )
