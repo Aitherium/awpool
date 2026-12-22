@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Model placement and warm-keeping for a personal mesh pool — which of YOUR devices should serve a model right now, and asking it to warm or park. A small client layered over awnet's peer registry; stdlib only."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "LicenseRef-MITNC-1.0" }
 # No external dependencies by design. Placement decisions are pure functions;
 # the only I/O is urllib against a peer's own HTTP API, and peer discovery is
 # a LAZY import of awnet (absent awnet is reported honestly, never a silent
